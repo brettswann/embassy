@@ -25,6 +25,10 @@ log = ["dep:log"]
 ## Enable Bluetooth (BLE) support using `bt-hci/bt-hci-transport`.
 bluetooth = ["dep:bt-hci-transport", "dep:embedded-io-async"]
 
+## Enable the OpenThread RCP channel: spinel carried over the esp-hosted `AUX`
+## interface (esp-hosted-mcu >= 3.1 with `CONFIG_ESP_HOSTED_CP_FEAT_OPENTHREAD`).
+openthread = ["dep:embedded-io-async", "esp-hosted-mcu"]
+
 #! ### Hosted firmware support
 #! At least one of the following features must be enabled. When both are enabled,
 #! the active version will be detected during device initialization. Some features

@@ -7,10 +7,7 @@
 #![allow(async_fn_in_trait)]
 
 use aligned::Aligned;
-#[cfg(not(feature = "bluetooth"))]
-use embassy_futures::select::{Either4 as EitherMany, select4 as select_many};
-#[cfg(feature = "bluetooth")]
-use embassy_futures::select::{Either5 as EitherMany, select5 as select_many};
+use embassy_futures::select::{Either6, select6};
 use embassy_net_driver_channel as ch;
 use embassy_net_driver_channel::driver::LinkState;
 use embassy_time::{Duration, Instant, Timer};
@@ -30,6 +27,8 @@ pub mod bluetooth;
 mod control;
 pub mod iface;
 mod ioctl;
+#[cfg(feature = "openthread")]
+pub mod openthread;
 mod rpc;
 
 pub use control::*;
@@ -118,6 +117,9 @@ enum InterfaceType {
     Hci,
     Priv,
     Test,
+    /// Auxiliary channel (esp-hosted-mcu 3.1+); the header's packet-type byte
+    /// carries the sub-type.
+    Aux,
 }
 
 const MAX_BUFFER_SIZE: usize = 1600;
@@ -139,6 +141,8 @@ pub struct State {
     ch: ch::State<4, 4>,
     #[cfg(feature = "bluetooth")]
     bt: bluetooth::BtState,
+    #[cfg(feature = "openthread")]
+    ot: openthread::OtState,
 }
 
 impl State {
@@ -151,6 +155,8 @@ impl State {
             ioctl_buffer: [0u8; MAX_IOCTL_SIZE],
             #[cfg(feature = "bluetooth")]
             bt: bluetooth::BtState::new(),
+            #[cfg(feature = "openthread")]
+            ot: openthread::OtState::new(),
         }
     }
 }
@@ -166,6 +172,11 @@ pub struct HostedResources<'a, I, OUT> {
     /// Bluetooth HCI transport, for use with a `bt-hci` host stack.
     #[cfg(feature = "bluetooth")]
     pub bluetooth: bluetooth::BtDriver<'a>,
+
+    /// OpenThread spinel byte pipe to the coprocessor's RCP, for an HDLC spinel
+    /// transport. Call [`Control::enable_openthread_rcp`] before using it.
+    #[cfg(feature = "openthread")]
+    pub openthread: openthread::OtDriver<'a>,
 
     /// Control handle for managing WiFi and driver state.
     pub control: Control<'a>,
@@ -188,6 +199,8 @@ where
 
     #[cfg(feature = "bluetooth")]
     let (bt_runner, bt_driver) = bluetooth::new(&mut state.bt);
+    #[cfg(feature = "openthread")]
+    let (ot_runner, ot_driver) = state.ot.split();
 
     let runner = Runner {
         ch: ch_runner,
@@ -200,12 +213,16 @@ where
         heartbeat_deadline: Instant::now() + HEARTBEAT_MAX_GAP,
         #[cfg(feature = "bluetooth")]
         bt: bt_runner,
+        #[cfg(feature = "openthread")]
+        ot: ot_runner,
     };
 
     HostedResources {
         net_device: device,
         #[cfg(feature = "bluetooth")]
         bluetooth: bt_driver,
+        #[cfg(feature = "openthread")]
+        openthread: ot_driver,
         control: Control::new(state_ch, &state.shared, &mut state.ioctl_buffer, &mut state.msg_buffer),
         runner,
     }
@@ -226,6 +243,8 @@ pub struct Runner<'a, I, OUT> {
 
     #[cfg(feature = "bluetooth")]
     bt: bluetooth::BtRunner<'a>,
+    #[cfg(feature = "openthread")]
+    ot: openthread::OtRunner<'a>,
 }
 
 /// Heartbeat from ESP32 have stopped
@@ -256,6 +275,8 @@ where
 
                 self.heartbeat_deadline = Instant::now() + HEARTBEAT_MAX_GAP;
                 self.backend = Backend::default();
+                #[cfg(feature = "openthread")]
+                self.ot.clear();
                 self.iface.init(true).await;
                 self.shared.interface_ready();
             }
@@ -267,19 +288,22 @@ where
             let ev = self.iface.wait_for_ready();
             let hb = Timer::at(self.heartbeat_deadline);
 
-            let event = select_many(
-                ioctl,
-                tx,
-                ev,
-                hb,
-                #[cfg(feature = "bluetooth")]
-                self.bt.tx_chan.receive(),
-            )
-            .await;
+            #[cfg(feature = "bluetooth")]
+            let bt = self.bt.tx_chan.receive();
+            #[cfg(not(feature = "bluetooth"))]
+            let bt = core::future::pending::<()>();
+
+            // Spinel bytes go straight into the frame buffer, after the header.
+            #[cfg(feature = "openthread")]
+            let ot = self.ot.tx(&mut buffer[PayloadHeader::SIZE..][..openthread::AUX_CHUNK]);
+            #[cfg(not(feature = "openthread"))]
+            let ot = core::future::pending::<usize>();
+
+            let event = select6(ioctl, tx, ev, hb, bt, ot).await;
 
             let mut tx_len = 0;
             match event {
-                EitherMany::First(PendingIoctl { buf, req_len }) => {
+                Either6::First(PendingIoctl { buf, req_len }) => {
                     let if_type_and_num = unwrap!(self.backend.encode_iface_type(InterfaceType::Serial));
 
                     let payload_len = self
@@ -297,7 +321,7 @@ where
                     header.copy(&mut buffer);
                     tx_len = PayloadHeader::SIZE + payload_len;
                 }
-                EitherMany::Second(packet) => {
+                Either6::Second(packet) => {
                     let packet_len = packet.len();
                     if let Some(if_type_and_num) = self.backend.encode_iface_type(InterfaceType::Sta) {
                         buffer[PayloadHeader::SIZE..][..packet_len].copy_from_slice(&packet);
@@ -318,11 +342,11 @@ where
                         buffer[..PayloadHeader::SIZE].fill(0);
                     }
                 }
-                EitherMany::Third(()) => {
+                Either6::Third(()) => {
                     buffer[..PayloadHeader::SIZE].fill(0);
                     tx_len = 0;
                 }
-                EitherMany::Fourth(()) => {
+                Either6::Fourth(()) => {
                     // Extend the deadline if initializing
                     if let ioctl::ControlState::Reboot | ioctl::ControlState::WaitingForInit = self.shared.state() {
                         self.heartbeat_deadline = Instant::now() + HEARTBEAT_MAX_GAP;
@@ -334,7 +358,7 @@ where
 
                 // Bluetooth HCI packet queued by the host stack.
                 #[cfg(feature = "bluetooth")]
-                EitherMany::Fifth(slot) => {
+                Either6::Fifth(slot) => {
                     if let Some(if_type_and_num) = self.backend.encode_iface_type(InterfaceType::Hci) {
                         // `slot.buf[0]` is the H4 packet type indicator; it travels in the
                         // payload header's `hci_priv_packet_type` field, and the remaining
@@ -361,6 +385,30 @@ where
                     }
                     slot.receive_done();
                 }
+                #[cfg(not(feature = "bluetooth"))]
+                Either6::Fifth(()) => unreachable!(),
+
+                // OpenThread spinel bytes queued by the host stack, already in `buffer`.
+                #[cfg(feature = "openthread")]
+                Either6::Sixth(len) => {
+                    if let Some(if_type_and_num) = self.backend.encode_iface_type(InterfaceType::Aux) {
+                        let header = PayloadHeader {
+                            if_type_and_num,
+                            len: len as _,
+                            offset: PayloadHeader::SIZE as _,
+                            seq_num: self.next_seq,
+                            hci_priv_packet_type: openthread::AUX_TYPE_OT,
+                            ..Default::default()
+                        };
+                        self.next_seq = self.next_seq.wrapping_add(1);
+                        header.copy(&mut buffer);
+                        tx_len = PayloadHeader::SIZE + len;
+                    } else {
+                        buffer[..PayloadHeader::SIZE].fill(0);
+                    }
+                }
+                #[cfg(not(feature = "openthread"))]
+                Either6::Sixth(_) => unreachable!(),
             }
 
             if buffer[0] != 0 {
@@ -396,6 +444,8 @@ where
         }
 
         let if_type_and_num = h.if_type_and_num;
+        #[cfg(feature = "openthread")]
+        let pkt_type = h.hci_priv_packet_type;
         let want_checksum = h.checksum;
         h.checksum = 0;
         let got_checksum = checksum(&buf[..PayloadHeader::SIZE + payload_len]);
@@ -446,6 +496,8 @@ where
                 #[cfg(feature = "defmt")]
                 debug!("priv rx: {=[u8]:02x}", payload);
             }
+            #[cfg(feature = "openthread")]
+            Some(InterfaceType::Aux) if pkt_type == openthread::AUX_TYPE_OT => self.ot.rx(payload),
             _ => warn!("unknown iftype {}", if_type_and_num),
         }
     }

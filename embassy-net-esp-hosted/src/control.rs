@@ -294,6 +294,17 @@ impl<'a> Control<'a> {
         self.backend.get_fw_version(&mut self.ioctl).await
     }
 
+    /// Start the coprocessor's OpenThread RCP, carried over the AUX channel
+    /// ([`HostedResources::openthread`](crate::HostedResources::openthread)).
+    ///
+    /// Needs esp-hosted-mcu 3.1+ built with `CONFIG_ESP_HOSTED_CP_FEAT_OPENTHREAD`
+    /// and `CONFIG_OPENTHREAD_RCP_CUSTOM`. Call after [`Self::init`], and again
+    /// after a coprocessor reset.
+    #[cfg(feature = "openthread")]
+    pub async fn enable_openthread_rcp(&mut self) -> Result<(), Error> {
+        self.backend.enable_openthread_rcp(&mut self.ioctl).await
+    }
+
     /// Initiate a firmware update.
     pub async fn ota_begin(&mut self) -> Result<(), Error> {
         self.backend.ota_begin(&mut self.ioctl).await
