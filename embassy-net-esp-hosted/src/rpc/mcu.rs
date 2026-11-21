@@ -12,7 +12,7 @@ use crate::proto::mcu::{
     Rpc_Req_WifiScanStart, Rpc_Req_WifiSetConfig, Rpc_Req_WifiStaGetApInfo, Rpc_Req_WifiStart, RpcEvent, RpcId,
     RpcType, wifi_ap_record, wifi_config, wifi_config_, wifi_init_config, wifi_scan_threshold, wifi_sta_config,
 };
-#[cfg(feature = "bluetooth")]
+#[cfg(any(feature = "bluetooth", feature = "openthread"))]
 use crate::proto::mcu::{Rpc_Req_FeatureControl, RpcFeature, RpcFeatureCommand, RpcFeatureOption};
 use crate::rpc::from_utf8_lossy;
 use crate::{FwVersion, InterfaceType, Network, WifiMode};
@@ -99,6 +99,7 @@ impl RpcBackend for McuBackend {
             InterfaceType::Hci => Some(4),
             InterfaceType::Priv => Some(5),
             InterfaceType::Test => Some(6),
+            InterfaceType::Aux => Some(7),
         }
     }
 
@@ -107,6 +108,7 @@ impl RpcBackend for McuBackend {
             1 => Some(InterfaceType::Sta),
             3 => Some(InterfaceType::Serial),
             4 => Some(InterfaceType::Hci),
+            7 => Some(InterfaceType::Aux),
             _ => None,
         }
     }
@@ -162,6 +164,26 @@ impl RpcBackend for McuBackend {
             exchange!(ctx, ReqFeatureControl, RespFeatureControl, req);
         }
 
+        Ok(())
+    }
+
+    #[cfg(feature = "openthread")]
+    async fn enable_openthread_rcp(&self, ctx: &mut IoctlCtx<'_>) -> Result<(), Error> {
+        // Fails unless the coprocessor was built with OpenThread over AUX.
+        let req = Rpc_Req_FeatureControl {
+            feature: RpcFeature::FeatureOpenthreadRcp,
+            command: RpcFeatureCommand::FeatureCommandQuery,
+            option: RpcFeatureOption::FeatureOptionQueryConfigured,
+        };
+        exchange!(ctx, ReqFeatureControl, RespFeatureControl, req);
+
+        // Initializes the RCP if needed and starts it; it begins sending at once.
+        let req = Rpc_Req_FeatureControl {
+            feature: RpcFeature::FeatureOpenthreadRcp,
+            command: RpcFeatureCommand::FeatureCommandEnable,
+            option: RpcFeatureOption::FeatureOptionNone,
+        };
+        exchange!(ctx, ReqFeatureControl, RespFeatureControl, req);
         Ok(())
     }
 

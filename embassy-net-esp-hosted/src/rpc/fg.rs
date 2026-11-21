@@ -88,7 +88,7 @@ impl RpcBackend for FgBackend {
             InterfaceType::Hci => Some(3),
             InterfaceType::Priv => Some(4),
             InterfaceType::Test => Some(5),
-            InterfaceType::Invalid => None,
+            InterfaceType::Invalid | InterfaceType::Aux => None,
         }
     }
 

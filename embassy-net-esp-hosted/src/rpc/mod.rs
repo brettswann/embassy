@@ -56,6 +56,11 @@ pub trait RpcBackend {
     async fn ota_begin(&self, ctx: &mut IoctlCtx<'_>) -> Result<(), Error>;
     async fn ota_write(&self, ctx: &mut IoctlCtx<'_>, chunk: &[u8]) -> Result<(), Error>;
     async fn ota_end(&self, ctx: &mut IoctlCtx<'_>) -> Result<(), Error>;
+    /// Start the coprocessor's OpenThread RCP (esp-hosted-mcu 3.1+ only).
+    #[cfg(feature = "openthread")]
+    async fn enable_openthread_rcp(&self, _ctx: &mut IoctlCtx<'_>) -> Result<(), Error> {
+        Err(Error::Internal)
+    }
     fn normalize_event(&self, raw: &[u8]) -> Option<HostedEvent>;
 }
 
@@ -155,6 +160,11 @@ impl RpcBackend for Backend {
 
     async fn ota_end(&self, ctx: &mut IoctlCtx<'_>) -> Result<(), Error> {
         each_backend!(self, b => b.ota_end(ctx).await)
+    }
+
+    #[cfg(feature = "openthread")]
+    async fn enable_openthread_rcp(&self, ctx: &mut IoctlCtx<'_>) -> Result<(), Error> {
+        each_backend!(self, b => b.enable_openthread_rcp(ctx).await)
     }
 
     fn normalize_event(&self, raw: &[u8]) -> Option<HostedEvent> {
