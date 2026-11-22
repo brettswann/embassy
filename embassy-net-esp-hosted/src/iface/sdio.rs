@@ -3,13 +3,14 @@
 //! Speaks the esp-hosted SDIO transport protocol on top of the [`sdio`] crate's
 //! [`SdioCard`]. Works with both `esp-hosted-mcu` and `esp-hosted-fg`.
 //!
-//! # Packet mode only
+//! # Packet and streaming mode
 //!
-//! The co-processor must run in *packet mode*, where each new-packet interrupt
-//! maps to a single packet that fits in one transfer buffer. `esp-hosted-fg` is
-//! always packet mode. For `esp-hosted-mcu`, SDIO *streaming mode* (the default)
-//! concatenates packets into one large transfer and is **not** supported here:
-//! disable `Enable SDIO Streaming Mode` on the co-processor.
+//! In *packet mode* each read returns a single packet. `esp-hosted-fg` is always
+//! packet mode. `esp-hosted-mcu` defaults to SDIO *streaming mode*, where one read
+//! returns every packet the co-processor has queued, back to back (each one
+//! `offset + len` bytes, unpadded). Both are handled: the whole pending length is
+//! read, in chunks if needed, into a staging buffer and handed out one packet per
+//! [`Interface::transfer`].
 //!
 //! The co-processor must also keep the SDIO payload checksum enabled (the
 //! default), as the transport layer always uses it.
@@ -47,6 +48,11 @@ const ESP_TX_BUFFER_MASK: u32 = 0x0FFF;
 /// Co-processor RX buffer size; one packet uses `ceil(len / this)` buffers.
 const ESP_RX_BUFFER_SIZE: usize = 1536;
 
+/// Staging buffer for reads from the co-processor. A streaming-mode read can
+/// carry many packets (esp-hosted-mcu queues up to 14 x 1536 B); longer reads are
+/// split into chunks of whole blocks.
+const RX_STAGING_SIZE: usize = 8 * 1024;
+
 /// SDIO interface for esp-hosted.
 ///
 /// Wraps an [`SdioCard`]. Pass the [`MmcBus`] to be used.
@@ -58,6 +64,14 @@ pub struct SdioInterface<B: MmcBus> {
     /// Last buffer-grant count read from `TOKEN_RDATA`. Cached so TX doesn't read
     /// the register on every packet; refreshed only when credits run out.
     cached_granted: u32,
+    /// Bytes read from the co-processor; unparsed ones are `rx[rx_head..rx_tail]`.
+    rx: Aligned<A4, [u8; RX_STAGING_SIZE]>,
+    rx_head: usize,
+    rx_tail: usize,
+    /// Bytes of the current co-processor transfer not yet read.
+    rx_left: usize,
+    /// Drop the rest of the current transfer (it held an undecodable packet).
+    rx_discard: bool,
 }
 
 impl<B: MmcBus> SdioInterface<B> {
@@ -71,7 +85,24 @@ impl<B: MmcBus> SdioInterface<B> {
             tx_buf_count: 0,
             rx_byte_count: 0,
             cached_granted: 0,
+            rx: Aligned([0; RX_STAGING_SIZE]),
+            rx_head: 0,
+            rx_tail: 0,
+            rx_left: 0,
+            rx_discard: false,
         }
+    }
+
+    fn reset_rx(&mut self) {
+        self.rx_head = 0;
+        self.rx_tail = 0;
+        self.rx_left = 0;
+        self.rx_discard = false;
+    }
+
+    /// Whether received packets are buffered or still to be read.
+    fn rx_pending(&self) -> bool {
+        self.rx_left > 0 || self.rx_tail > self.rx_head
     }
 
     async fn try_init(&mut self) -> Result<(), MmcError> {
@@ -83,6 +114,7 @@ impl<B: MmcBus> SdioInterface<B> {
         self.tx_buf_count = 0;
         self.rx_byte_count = 0;
         self.cached_granted = 0;
+        self.reset_rx();
 
         self.card.enable_functions(FUNC1_MASK).await?;
         self.card.set_block_size(0, ESP_BLOCK_SIZE as u16).await?;
@@ -129,18 +161,23 @@ impl<B: MmcBus> SdioInterface<B> {
         Ok((interrupts, packet_len))
     }
 
-    /// Read `len` bytes via a single block-only CMD53. The transfer is rounded up
-    /// to whole blocks (the co-processor zero-pads the tail); the address encodes
-    /// the real `len`, so the co-processor's FIFO still advances by `len`.
-    async fn read_data(&mut self, buffer: &mut Aligned<A4, [u8]>, len: usize) -> Result<(), MmcError> {
+    /// Read the next `len` bytes of the current transfer into `rx[rx_tail..]` via
+    /// a single block-only CMD53, rounded up to whole blocks. The address encodes
+    /// the bytes left in the transfer (`rx_left`), so a transfer can be read in
+    /// several chunks; only the last may be partial (the co-processor zero-pads it).
+    async fn read_chunk(&mut self, len: usize) -> Result<(), MmcError> {
         let blocks_n = len.div_ceil(ESP_BLOCK_SIZE);
-        // SAFETY: `buffer` is A4-aligned and `blocks_n * ESP_BLOCK_SIZE <= buffer.len()`
-        // (the caller guards against the padded length overflowing the buffer).
+        assert!(self.rx_tail.is_multiple_of(4) && self.rx_tail + blocks_n * ESP_BLOCK_SIZE <= RX_STAGING_SIZE);
+        // SAFETY: `rx` is A4-aligned and `rx_tail` is a multiple of 4, so the
+        // destination is A4-aligned; the assert keeps the padded length in bounds.
         let blocks: &mut [Aligned<A4, [u8; ESP_BLOCK_SIZE]>] = unsafe {
-            core::slice::from_raw_parts_mut(buffer.as_mut_ptr() as *mut Aligned<A4, [u8; ESP_BLOCK_SIZE]>, blocks_n)
+            core::slice::from_raw_parts_mut(
+                self.rx.as_mut_ptr().add(self.rx_tail) as *mut Aligned<A4, [u8; ESP_BLOCK_SIZE]>,
+                blocks_n,
+            )
         };
         self.card
-            .cmd53_read_blocks::<ESP_BLOCK_SIZE>(SDIO_FUNC_1, true, ESP_DATA_END_ADDR - len as u32, blocks)
+            .cmd53_read_blocks::<ESP_BLOCK_SIZE>(SDIO_FUNC_1, true, ESP_DATA_END_ADDR - self.rx_left as u32, blocks)
             .await?;
         Ok(())
     }
@@ -149,7 +186,8 @@ impl<B: MmcBus> SdioInterface<B> {
     /// boundary is sent from `buffer` and discarded by the co-processor.
     async fn write_data(&mut self, buffer: &Aligned<A4, [u8]>, len: usize) -> Result<(), MmcError> {
         let blocks_n = len.div_ceil(ESP_BLOCK_SIZE);
-        // SAFETY: see `read_data`.
+        // SAFETY: `buffer` is A4-aligned and the caller guards against the padded
+        // length overflowing it.
         let blocks: &[Aligned<A4, [u8; ESP_BLOCK_SIZE]>] = unsafe {
             core::slice::from_raw_parts(buffer.as_ptr() as *const Aligned<A4, [u8; ESP_BLOCK_SIZE]>, blocks_n)
         };
@@ -199,30 +237,92 @@ impl<B: MmcBus> SdioInterface<B> {
         Ok(())
     }
 
-    async fn read_packet(&mut self, buffer: &mut Aligned<A4, [u8]>) -> Result<usize, MmcError> {
+    /// Start a new transfer if the co-processor has data pending.
+    async fn poll_rx(&mut self) -> Result<(), MmcError> {
         let (interrupts, raw) = self.read_status().await?;
 
         if interrupts & NEW_PACKET_INT == 0 {
-            return Ok(0);
+            return Ok(());
         }
         self.write_reg32(REG_INT_CLR, interrupts).await?;
 
         let raw = raw & ESP_LEN_MASK;
         let len = (raw.wrapping_sub(self.rx_byte_count) & ESP_LEN_MASK) as usize;
-
         if len == 0 {
-            return Ok(0);
+            return Ok(());
         }
-        // The block-only read rounds up to a whole block, so guard the padded length.
-        if len.div_ceil(ESP_BLOCK_SIZE) * ESP_BLOCK_SIZE > buffer.len() {
-            warn!("sdio: rx packet length {} exceeds buffer", len);
-            return Ok(0);
-        }
-
-        self.read_data(buffer, len).await?;
+        // The co-processor's counter moves on by the whole transfer.
         self.rx_byte_count = (self.rx_byte_count + len as u32) % ESP_RX_BYTE_MAX;
+        self.reset_rx();
+        self.rx_left = len;
+        Ok(())
+    }
 
-        Ok(len)
+    /// Copy the next received packet into `buffer`, reading more of the current
+    /// transfer as needed. Returns its length, or 0 if none is available.
+    async fn next_packet(&mut self, buffer: &mut Aligned<A4, [u8]>) -> Result<usize, MmcError> {
+        loop {
+            let avail = self.rx_tail - self.rx_head;
+            if !self.rx_discard && avail >= PayloadHeader::SIZE {
+                let h = &self.rx[self.rx_head..];
+                let len = u16::from_le_bytes([h[2], h[3]]) as usize;
+                let offset = u16::from_le_bytes([h[4], h[5]]) as usize;
+                let size = offset + len;
+                if offset != PayloadHeader::SIZE || len == 0 || size > buffer.len() {
+                    // Zero padding at the end of a transfer, or garbage: nothing
+                    // after it can be framed, so drop the rest of the transfer.
+                    if len != 0 || offset != 0 {
+                        warn!(
+                            "sdio: bad rx packet (len {}, offset {}), dropping transfer",
+                            len, offset
+                        );
+                    }
+                    self.rx_discard = true;
+                } else if avail >= size {
+                    buffer[..size].copy_from_slice(&self.rx[self.rx_head..][..size]);
+                    self.rx_head += size;
+                    if self.rx_head == self.rx_tail && self.rx_left == 0 {
+                        self.reset_rx();
+                    }
+                    return Ok(size);
+                }
+            }
+
+            if self.rx_discard {
+                self.rx_head = self.rx_tail;
+            }
+            if self.rx_left == 0 {
+                if self.rx_tail > self.rx_head {
+                    warn!(
+                        "sdio: rx transfer ended mid-packet, dropping {} bytes",
+                        self.rx_tail - self.rx_head
+                    );
+                }
+                self.reset_rx();
+                return Ok(0);
+            }
+
+            // Keep the unparsed bytes, placed so that the next read starts 4-aligned.
+            let avail = self.rx_tail - self.rx_head;
+            let start = (4 - avail % 4) % 4;
+            self.rx.copy_within(self.rx_head..self.rx_tail, start);
+            self.rx_head = start;
+            self.rx_tail = start + avail;
+
+            let free = RX_STAGING_SIZE - self.rx_tail;
+            let chunk = if self.rx_left.div_ceil(ESP_BLOCK_SIZE) * ESP_BLOCK_SIZE <= free {
+                self.rx_left
+            } else {
+                free / ESP_BLOCK_SIZE * ESP_BLOCK_SIZE
+            };
+            if let Err(e) = self.read_chunk(chunk).await {
+                // A transfer can't be resumed after a failed read.
+                self.reset_rx();
+                return Err(e);
+            }
+            self.rx_left -= chunk;
+            self.rx_tail += chunk;
+        }
     }
 }
 
@@ -249,6 +349,10 @@ impl<B: MmcBus> Interface for SdioInterface<B> {
     async fn wait_for_handshake(&mut self) {}
 
     async fn wait_for_ready(&mut self) {
+        // Packets left over from a streaming-mode transfer need no interrupt.
+        if self.rx_pending() {
+            return;
+        }
         if let Err(e) = self.card.wait_for_event().await {
             warn!("sdio: wait_for_event failed: {:?}", e);
         }
@@ -261,7 +365,13 @@ impl<B: MmcBus> Interface for SdioInterface<B> {
             warn!("sdio: tx failed: {:?}", e);
         }
 
-        let received = match self.read_packet(buffer).await {
+        let rx = async {
+            if !self.rx_pending() {
+                self.poll_rx().await?;
+            }
+            self.next_packet(buffer).await
+        };
+        let received = match rx.await {
             Ok(n) => n,
             Err(e) => {
                 warn!("sdio: rx failed: {:?}", e);
