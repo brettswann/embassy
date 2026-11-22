@@ -28,6 +28,10 @@ struct SharedInner {
     connect: ConnectState,
     control_waker: WakerRegistration,
     runner_waker: WakerRegistration,
+    /// Replies still owed for ioctls that were sent and then cancelled. The
+    /// co-processor answers requests in order, so the next replies belong to
+    /// them, not to the current ioctl.
+    stale_replies: u8,
 }
 
 #[derive(Clone, Copy)]
@@ -54,6 +58,7 @@ impl Shared {
             connect: ConnectState::Idle,
             control_waker: WakerRegistration::new(),
             runner_waker: WakerRegistration::new(),
+            stale_replies: 0,
         }))
     }
 
@@ -83,7 +88,13 @@ impl Shared {
     }
 
     pub fn ioctl_cancel(&self) {
-        self.0.borrow_mut().ioctl = IoctlState::Done { resp_len: 0 };
+        let mut this = self.0.borrow_mut();
+        // Once sent, the co-processor will still reply; drop that reply when it
+        // comes instead of handing it to the next ioctl.
+        if let IoctlState::Sent { .. } = this.ioctl {
+            this.stale_replies = this.stale_replies.saturating_add(1);
+        }
+        this.ioctl = IoctlState::Done { resp_len: 0 };
     }
 
     pub fn ioctl(&self, buf: &mut [u8], req_len: usize) -> impl Future<Output = usize> + '_ {
@@ -100,6 +111,11 @@ impl Shared {
 
     pub fn ioctl_done(&self, response: &[u8]) {
         let mut this = self.0.borrow_mut();
+        if this.stale_replies > 0 {
+            this.stale_replies -= 1;
+            debug!("dropping reply to a cancelled ioctl");
+            return;
+        }
         if let IoctlState::Sent { buf } = this.ioctl {
             trace!("ioctl resp bytes: {:02x}", Bytes(response));
 
@@ -118,6 +134,8 @@ impl Shared {
     pub fn reboot(&self) {
         let mut this = self.0.borrow_mut();
         this.state = ControlState::Reboot;
+        // A reset co-processor won't answer anything sent before it.
+        this.stale_replies = 0;
     }
 
     pub fn interface_ready(&self) {
