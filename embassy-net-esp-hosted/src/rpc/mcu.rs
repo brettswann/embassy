@@ -574,6 +574,7 @@ impl TryFrom<&wifi_ap_record> for Network {
             ssid: from_utf8_lossy(&value.ssid),
             bssid: (&value.bssid[..]).try_into().map_err(|_| Error::Internal)?,
             rssi: value.rssi,
+            channel: value.primary,
             security: map_mcu_security(value.authmode),
         })
     }

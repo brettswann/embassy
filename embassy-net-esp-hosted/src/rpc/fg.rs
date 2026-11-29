@@ -304,6 +304,7 @@ impl TryFrom<&ScanResult> for Network {
                 .map_err(|_| Error::Internal)
                 .and_then(parse_mac)?,
             rssi: value.rssi,
+            channel: value.chnl,
             security: map_fg_security(value.sec_prot.0),
         })
     }
