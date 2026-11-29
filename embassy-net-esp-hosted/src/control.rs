@@ -109,6 +109,8 @@ pub struct Network {
     pub bssid: [u8; 6],
     /// Received Signal Strength Indicator, in dBm.
     pub rssi: i32,
+    /// Primary channel: 1 to 14 is 2.4 GHz, 32 and up is 5 GHz.
+    pub channel: u32,
     /// Security mode.
     pub security: Security,
 }
